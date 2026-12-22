@@ -228,6 +228,7 @@ where
     };
 
     let mut log_events = vec![];
+    let mut bus_events = vec![];
     for (i, event) in events.into_iter().enumerate() {
         let init_report_status = init_report_statuses.get(i).and_then(Option::as_ref);
         if let Some(log) = platform_logs.to_log(&event.record, init_report_status) {
@@ -251,14 +252,10 @@ where
             }
         }
 
-        match event.record {
-            LambdaTelemetryRecord::PlatformRuntimeDone { .. } => {
-                if let Err(e) = bus_tx.send(event.clone()).await {
-                    error!("unable to send telemetry event to bus: {}", e);
-                    // Should handle this?
-                }
-            }
-            _ => {} // todo: handle more
+        if let LambdaTelemetryRecord::PlatformRuntimeDone { .. }
+        | LambdaTelemetryRecord::PlatformReport { .. } = event.record
+        {
+            bus_events.push(event);
         }
     }
 
@@ -274,6 +271,14 @@ where
             Err(e) => {
                 log_with_limit(move || warn!("Failed to convert log events: {}", e));
             }
+        }
+    }
+
+    // Send the logs first, so that the logs of an invocation are queued before its
+    // runtimeDone or report triggers a flush.
+    for event in bus_events {
+        if let Err(e) = bus_tx.send(event).await {
+            error!("unable to send telemetry event to bus: {}", e);
         }
     }
 
@@ -393,10 +398,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_logs_are_queued_before_the_bus_events() {
+        let (bus_tx, mut bus_rx) = bounded(1);
+        let (logs_tx, logs_rx) = bounded(10);
+
+        let handler = tokio::spawn(handle_request(
+            bus_tx,
+            logs_tx,
+            Resource::default(),
+            PlatformLogs::default(),
+            Full::new(Bytes::from(EVENTS)),
+        ));
+
+        assert!(bus_rx.next().await.is_some());
+        assert!(logs_rx.try_recv().is_some());
+
+        assert!(bus_rx.next().await.is_some());
+        handler.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn test_platform_records_not_logged_by_default() {
         let (bodies, bus_events) = bodies(EVENTS, PlatformLogs::default()).await;
         assert_eq!(vec!["hello".to_string()], bodies);
-        assert_eq!(1, bus_events);
+        assert_eq!(2, bus_events);
     }
 
     #[tokio::test]
@@ -414,7 +439,7 @@ mod tests {
             ],
             bodies
         );
-        assert_eq!(1, bus_events);
+        assert_eq!(2, bus_events);
     }
 
     #[tokio::test]

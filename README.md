@@ -173,7 +173,7 @@ For long-running invocations, a **global backup timer** is used to flush telemet
 
 Set `ROTEL_LAMBDA_FLUSH_MODE=after-call` to always flush at the end of each invocation. Periodic flushing holds telemetry while the execution environment is frozen between invocations; if Lambda reclaims an idle environment, whatever is still buffered must be exported within the shutdown window. Flushing after every call keeps nothing buffered across invocations, at the cost of the billed duration described above. The default is `adaptive`.
 
-On shutdown the extension flushes any buffered telemetry before stopping its exporters.
+On shutdown the extension waits up to 300 ms for Lambda to deliver the last invocation's report, then flushes any buffered telemetry before stopping its exporters.
 
 ## Function logs
 
