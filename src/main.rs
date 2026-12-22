@@ -19,10 +19,12 @@ use rotel::listener::Listener;
 use rotel::topology::flush_control::{FlushBroadcast, FlushSender};
 use rotel_extension::env::{EnvArnParser, resolve_secrets};
 use rotel_extension::lambda;
+use rotel_extension::lambda::platform_logs::{PlatformLogs, parse_platform_logs};
 use rotel_extension::lambda::telemetry_api::TelemetryAPI;
 use rotel_extension::lifecycle::flush_control::{
     Clock, DEFAULT_FLUSH_INTERVAL_MILLIS, FlushControl, FlushMode, FlushPolicy,
 };
+use rotel_extension::lifecycle::shutdown_drain::{InvocationTracker, wait_for_last_report};
 use rustls::crypto::CryptoProvider;
 use std::collections::HashMap;
 use std::env;
@@ -31,7 +33,7 @@ use std::ops::Add;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, Interval, timeout};
+use tokio::time::{Instant, Interval, timeout, timeout_at};
 use tokio::{pin, select};
 use tokio_util::sync::CancellationToken;
 use tower_http::BoxError;
@@ -54,7 +56,10 @@ pub const FLUSH_EXPORTERS_TIMEOUT_MILLIS: u64 = 3_000;
 // Lambda gives external extensions two seconds in total to shut down. Spend most of it
 // exporting what is still buffered, and keep the rest for tearing down the pipelines.
 pub const SHUTDOWN_TOTAL_MILLIS: u64 = 2_000;
-pub const SHUTDOWN_FLUSH_TIMEOUT_MILLIS: u64 = 1_300;
+// Lambda can deliver the last invocation's records after SHUTDOWN, so wait for its report first.
+pub const SHUTDOWN_DRAIN_TIMEOUT_MILLIS: u64 = 300;
+// The flush ends at this point after SHUTDOWN, so it also gets the time the wait did not use.
+pub const SHUTDOWN_FLUSH_DEADLINE_MILLIS: u64 = 1_400;
 
 #[derive(Debug, Parser)]
 #[command(name = "rotel-lambda-extension")]
@@ -98,6 +103,17 @@ struct Arguments {
     /// Export the function's stdout and stderr as logs. Turn this off when the
     /// function already exports its logs over OTLP, or every line arrives twice.
     lambda_forward_function_logs: bool,
+
+    #[arg(
+        long,
+        env = "ROTEL_LAMBDA_PLATFORM_LOGS",
+        default_value = "",
+        value_parser = parse_platform_logs
+    )]
+    /// Lambda platform records to export as log lines, comma separated: start, end,
+    /// report, init-start, init-runtime-done, init-report, logs-dropped or all. None
+    /// by default.
+    lambda_platform_logs: PlatformLogs,
 
     // This is ignored in these options, but we keep it here to avoid an error on unknown
     // options
@@ -183,6 +199,7 @@ fn main() -> ExitCode {
         &opt.environment,
         opt.lambda_flush_mode.into(),
         opt.lambda_forward_function_logs,
+        opt.lambda_platform_logs,
     ) {
         Ok(_) => {}
         Err(e) => {
@@ -235,6 +252,7 @@ impl Substitutor for ArnEnvSubstitutor {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_arguments)]
 async fn run_extension(
     start_time: Instant,
     mut agent_args: Box<AgentRun>,
@@ -243,6 +261,7 @@ async fn run_extension(
     env: &String,
     flush_policy: FlushPolicy,
     forward_function_logs: bool,
+    platform_logs: PlatformLogs,
 ) -> Result<(), BoxError> {
     let mut tapi_join_set = JoinSet::new();
     let mut agent_join_set = JoinSet::new();
@@ -323,7 +342,7 @@ async fn run_extension(
         return Err(format!("Failed to subscribe to telemetry: {}", e).into());
     }
 
-    let telemetry = TelemetryAPI::new(telemetry_listener, logs_tx);
+    let telemetry = TelemetryAPI::new(telemetry_listener, logs_tx, platform_logs);
     let telemetry_cancel = CancellationToken::new();
     {
         let token = telemetry_cancel.clone();
@@ -346,7 +365,8 @@ async fn run_extension(
         Ok(evt) => evt,
         Err(e) => return Err(format!("Failed to read next event: {}", e).into()),
     };
-    handle_next_response(next_evt);
+    let mut tracker = InvocationTracker::default();
+    handle_next_response(next_evt, &mut tracker);
 
     info!(?flush_policy, forward_function_logs, "Using flush policy");
     let mut flush_control = FlushControl::with_policy(SystemClock {}, flush_policy);
@@ -364,6 +384,7 @@ async fn run_extension(
                     select! {
                         msg = bus_rx.next() => {
                             if let Some(evt) = msg {
+                                tracker.observe(&evt.record);
                                 if let LambdaTelemetryRecord::PlatformRuntimeDone {..} = evt.record {
                                     break 'inner;
                                 }
@@ -405,7 +426,7 @@ async fn run_extension(
                         Err(e) => return Err(format!("Failed to read next event: {}", e).into()),
                     };
 
-                should_shutdown = handle_next_response(next_evt);
+                should_shutdown = handle_next_response(next_evt, &mut tracker);
             }
             FlushMode::Periodic(mut control) => {
                 // Check if we need to force a flush, this should happen concurrently with the
@@ -435,7 +456,7 @@ async fn run_extension(
                             match next_resp {
                                 Err(e) => return Err(format!("Failed to read next event: {}", e).into()),
                                 Ok(next_evt) => {
-                                    should_shutdown = handle_next_response(next_evt);
+                                    should_shutdown = handle_next_response(next_evt, &mut tracker);
 
                                     break 'periodic_inner;
                                 }
@@ -443,8 +464,10 @@ async fn run_extension(
                             }
                         }
 
-                        _ = bus_rx.next() => {
-                            // Mostly ignore these here for now
+                        msg = bus_rx.next() => {
+                            if let Some(evt) = msg {
+                                tracker.observe(&evt.record);
+                            }
                         },
 
                         e = wait::wait_for_any_task(&mut tapi_join_set) => {
@@ -476,12 +499,23 @@ async fn run_extension(
     }
 
     // We have two seconds to completely shutdown
-    let final_stop = Instant::now().add(Duration::from_millis(SHUTDOWN_TOTAL_MILLIS));
+    let shutdown_start = Instant::now();
+    let final_stop = shutdown_start.add(Duration::from_millis(SHUTDOWN_TOTAL_MILLIS));
+
+    if !wait_for_last_report(
+        &mut tracker,
+        &mut bus_rx,
+        Duration::from_millis(SHUTDOWN_DRAIN_TIMEOUT_MILLIS),
+    )
+    .await
+    {
+        warn!("Timed out waiting for the last invocation's report on shutdown");
+    }
 
     // Export what is still buffered (in periodic mode, up to one flush interval of
     // telemetry) before the pipelines are cancelled; otherwise it is dropped.
-    if timeout(
-        Duration::from_millis(SHUTDOWN_FLUSH_TIMEOUT_MILLIS),
+    if timeout_at(
+        shutdown_start.add(Duration::from_millis(SHUTDOWN_FLUSH_DEADLINE_MILLIS)),
         force_flush(
             &mut flush_logs_tx,
             &mut flush_pipeline_tx,
@@ -575,9 +609,12 @@ async fn force_flush(
     default_flush.reset();
 }
 
-fn handle_next_response(evt: NextEvent) -> bool {
+fn handle_next_response(evt: NextEvent, tracker: &mut InvocationTracker) -> bool {
     match evt {
-        NextEvent::Invoke(invoke) => debug!("Received an invoke request: {:?}", invoke),
+        NextEvent::Invoke(invoke) => {
+            debug!("Received an invoke request: {:?}", invoke);
+            tracker.invoked(&invoke.request_id);
+        }
         NextEvent::Shutdown(_) => return true,
     }
 

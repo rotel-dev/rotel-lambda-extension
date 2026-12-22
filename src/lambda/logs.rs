@@ -1,4 +1,5 @@
 use crate::lambda::otel_string_attr;
+use crate::lambda::platform_logs::PlatformLog;
 use chrono::{DateTime, Utc};
 use opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope};
@@ -6,7 +7,7 @@ use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs, S
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_semantic_conventions::attribute::FAAS_INVOCATION_ID;
 use serde_json::Value;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tower::BoxError;
 
 const LOG_SCOPE: &str = "github.com/streamfold/rotel-lambda-extension";
@@ -14,6 +15,7 @@ const LOG_SCOPE: &str = "github.com/streamfold/rotel-lambda-extension";
 pub(crate) enum Log {
     Function(DateTime<Utc>, Value),
     Extension(DateTime<Utc>, Value),
+    Platform(DateTime<Utc>, PlatformLog),
 }
 
 impl Log {
@@ -21,13 +23,7 @@ impl Log {
         match self {
             Log::Function { .. } => "function".to_string(),
             Log::Extension { .. } => "extension".to_string(),
-        }
-    }
-
-    fn into_parts(self) -> (DateTime<Utc>, serde_json::Value) {
-        match self {
-            Log::Function(dt, l) => (dt, l),
-            Log::Extension(dt, l) => (dt, l),
+            Log::Platform { .. } => "platform".to_string(),
         }
     }
 }
@@ -54,7 +50,10 @@ pub(crate) fn parse_logs(resource: Resource, logs: Vec<Log>) -> Result<ResourceL
         .into_iter()
         .map(|log| {
             let log_type = log.get_type();
-            let (time, record) = log.into_parts();
+            let (time, record) = match log {
+                Log::Function(dt, l) | Log::Extension(dt, l) => (dt, l),
+                Log::Platform(dt, pl) => return Ok(platform_log_record(dt, pl, now)),
+            };
 
             let mut lr = LogRecord::default();
 
@@ -118,6 +117,29 @@ pub(crate) fn parse_logs(resource: Resource, logs: Vec<Log>) -> Result<ResourceL
     Ok(rl)
 }
 
+fn platform_log_record(time: DateTime<Utc>, log: PlatformLog, now: Duration) -> LogRecord {
+    let mut lr = LogRecord::default();
+
+    lr.attributes.push(otel_string_attr("type", "platform"));
+    if let Some(request_id) = &log.request_id {
+        lr.attributes
+            .push(otel_string_attr(FAAS_INVOCATION_ID, request_id));
+    }
+    lr.time_unix_nano = time.timestamp_nanos_opt().unwrap_or(now.as_nanos() as i64) as u64;
+    lr.observed_time_unix_nano = now.as_nanos() as u64;
+    lr.severity_number = i32::from(log.severity);
+    lr.severity_text = match log.severity {
+        SeverityNumber::Warn => "WARN",
+        _ => "INFO",
+    }
+    .to_string();
+    lr.body = Some(AnyValue {
+        value: Some(StringValue(log.message)),
+    });
+
+    lr
+}
+
 fn severity_text_to_number(level: &String) -> SeverityNumber {
     let upper = level.to_uppercase();
 
@@ -157,6 +179,7 @@ fn severity_text_to_number(level: &String) -> SeverityNumber {
 mod tests {
     use crate::lambda::logs::{Log, parse_logs};
     use crate::lambda::otel_string_attr;
+    use crate::lambda::platform_logs::PlatformLog;
     use chrono::DateTime;
     use lambda_extension::LambdaTelemetryRecord;
     use opentelemetry_proto::tonic::common::v1::KeyValue;
@@ -329,6 +352,45 @@ mod tests {
         assert_eq!(
             StringValue("the message".to_string()),
             log1.body.unwrap().value.unwrap()
+        );
+    }
+
+    #[test]
+    fn test_log_parse_platform() {
+        let tm1 = DateTime::from(SystemTime::now().sub(Duration::from_secs(3600)));
+        let mut r = Resource::default();
+        r.attributes
+            .push(otel_string_attr(SERVICE_NAME, "test_log_parse"));
+
+        let logs = vec![Log::Platform(
+            tm1,
+            PlatformLog {
+                message: "REPORT RequestId: abc".to_string(),
+                request_id: Some("abc".to_string()),
+                severity: SeverityNumber::Warn,
+            },
+        )];
+
+        let mut res = parse_logs(r, logs).unwrap();
+        let log = res.scope_logs[0].log_records.pop().unwrap();
+
+        assert_eq!(
+            tm1.timestamp_nanos_opt().unwrap() as u64,
+            log.time_unix_nano
+        );
+        assert_eq!(SeverityNumber::Warn as i32, log.severity_number);
+        assert_eq!("WARN", log.severity_text);
+        assert_eq!(
+            Some("platform".to_string()),
+            find_str_attr(&log.attributes, "type")
+        );
+        assert_eq!(
+            Some("abc".to_string()),
+            find_str_attr(&log.attributes, FAAS_INVOCATION_ID)
+        );
+        assert_eq!(
+            StringValue("REPORT RequestId: abc".to_string()),
+            log.body.unwrap().value.unwrap()
         );
     }
 
