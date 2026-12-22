@@ -4,6 +4,7 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 pub mod api;
 mod constants;
 mod logs;
+pub mod platform_logs;
 pub mod telemetry_api;
 pub mod types;
 
