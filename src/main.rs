@@ -19,6 +19,7 @@ use rotel::listener::Listener;
 use rotel::topology::flush_control::{FlushBroadcast, FlushSender};
 use rotel_extension::env::{EnvArnParser, resolve_secrets};
 use rotel_extension::lambda;
+use rotel_extension::lambda::platform_logs::{PlatformLogs, parse_platform_logs};
 use rotel_extension::lambda::telemetry_api::TelemetryAPI;
 use rotel_extension::lifecycle::flush_control::{
     Clock, DEFAULT_FLUSH_INTERVAL_MILLIS, FlushControl, FlushMode, FlushPolicy,
@@ -98,6 +99,17 @@ struct Arguments {
     /// Export the function's stdout and stderr as logs. Turn this off when the
     /// function already exports its logs over OTLP, or every line arrives twice.
     lambda_forward_function_logs: bool,
+
+    #[arg(
+        long,
+        env = "ROTEL_LAMBDA_PLATFORM_LOGS",
+        default_value = "",
+        value_parser = parse_platform_logs
+    )]
+    /// Lambda platform records to export as log lines, comma separated: start, end,
+    /// report, init-start, init-runtime-done, init-report, logs-dropped or all. None
+    /// by default.
+    lambda_platform_logs: PlatformLogs,
 
     // This is ignored in these options, but we keep it here to avoid an error on unknown
     // options
@@ -183,6 +195,7 @@ fn main() -> ExitCode {
         &opt.environment,
         opt.lambda_flush_mode.into(),
         opt.lambda_forward_function_logs,
+        opt.lambda_platform_logs,
     ) {
         Ok(_) => {}
         Err(e) => {
@@ -235,6 +248,7 @@ impl Substitutor for ArnEnvSubstitutor {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_arguments)]
 async fn run_extension(
     start_time: Instant,
     mut agent_args: Box<AgentRun>,
@@ -243,6 +257,7 @@ async fn run_extension(
     env: &String,
     flush_policy: FlushPolicy,
     forward_function_logs: bool,
+    platform_logs: PlatformLogs,
 ) -> Result<(), BoxError> {
     let mut tapi_join_set = JoinSet::new();
     let mut agent_join_set = JoinSet::new();
@@ -323,7 +338,7 @@ async fn run_extension(
         return Err(format!("Failed to subscribe to telemetry: {}", e).into());
     }
 
-    let telemetry = TelemetryAPI::new(telemetry_listener, logs_tx);
+    let telemetry = TelemetryAPI::new(telemetry_listener, logs_tx, platform_logs);
     let telemetry_cancel = CancellationToken::new();
     {
         let token = telemetry_cancel.clone();

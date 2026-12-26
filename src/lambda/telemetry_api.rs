@@ -1,5 +1,6 @@
 use crate::lambda::logs::{Log, parse_logs};
 use crate::lambda::otel_string_attr;
+use crate::lambda::platform_logs::{PlatformLogType, PlatformLogs, init_report_statuses};
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
 use http::{Method, Request, Response, StatusCode};
@@ -41,11 +42,20 @@ static LOG_LIMIT_LAST_LOG: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| M
 pub struct TelemetryAPI {
     pub listener: Listener,
     pub logs_tx: BoundedSender<Message<ResourceLogs>>,
+    pub platform_logs: PlatformLogs,
 }
 
 impl TelemetryAPI {
-    pub fn new(listener: Listener, logs_tx: BoundedSender<Message<ResourceLogs>>) -> Self {
-        Self { listener, logs_tx }
+    pub fn new(
+        listener: Listener,
+        logs_tx: BoundedSender<Message<ResourceLogs>>,
+        platform_logs: PlatformLogs,
+    ) -> Self {
+        Self {
+            listener,
+            logs_tx,
+            platform_logs,
+        }
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -59,8 +69,12 @@ impl TelemetryAPI {
         cancellation: CancellationToken,
     ) -> Result<(), BoxError> {
         let resource = resource_from_env();
-        let svc =
-            ServiceBuilder::new().service(TelemetryService::new(resource, bus_tx, self.logs_tx));
+        let svc = ServiceBuilder::new().service(TelemetryService::new(
+            resource,
+            bus_tx,
+            self.logs_tx,
+            self.platform_logs,
+        ));
         let svc = TowerToHyperService::new(svc);
 
         let timer = hyper_util::rt::TokioTimer::new();
@@ -123,6 +137,7 @@ pub struct TelemetryService {
     resource: Resource,
     bus_tx: BoundedSender<JsonLambdaTelemetry>,
     logs_tx: BoundedSender<Message<ResourceLogs>>,
+    platform_logs: PlatformLogs,
 }
 
 impl TelemetryService {
@@ -130,11 +145,13 @@ impl TelemetryService {
         resource: Resource,
         bus_tx: BoundedSender<JsonLambdaTelemetry>,
         logs_tx: BoundedSender<Message<ResourceLogs>>,
+        platform_logs: PlatformLogs,
     ) -> Self {
         Self {
             resource,
             bus_tx,
             logs_tx,
+            platform_logs,
         }
     }
 }
@@ -178,6 +195,7 @@ where
             self.bus_tx.clone(),
             self.logs_tx.clone(),
             self.resource.clone(),
+            self.platform_logs.clone(),
             body,
         ))
     }
@@ -187,6 +205,7 @@ async fn handle_request<H>(
     bus_tx: BoundedSender<JsonLambdaTelemetry>,
     logs_tx: BoundedSender<Message<ResourceLogs>>,
     resource: Resource,
+    platform_logs: PlatformLogs,
     body: H,
 ) -> Result<Response<Full<Bytes>>, BoxError>
 where
@@ -198,8 +217,23 @@ where
     let events: Vec<JsonLambdaTelemetry> = serde_json::from_slice(&buf.to_vec())
         .map_err(|e| format!("unable to parse telemetry events from json: {}", e))?;
 
+    let has_init_report = platform_logs.enabled(PlatformLogType::InitReport)
+        && events
+            .iter()
+            .any(|e| matches!(e.record, LambdaTelemetryRecord::PlatformInitReport { .. }));
+    let init_report_statuses = if has_init_report {
+        init_report_statuses(&buf)
+    } else {
+        vec![]
+    };
+
     let mut log_events = vec![];
-    for event in events {
+    for (i, event) in events.into_iter().enumerate() {
+        let init_report_status = init_report_statuses.get(i).and_then(Option::as_ref);
+        if let Some(log) = platform_logs.to_log(&event.record, init_report_status) {
+            log_events.push(Log::Platform(event.time, log));
+        }
+
         // We should avoid logging on Extension or Function events, since it can cause a logging
         // loop
         match event.record {
@@ -313,4 +347,93 @@ fn log_with_limit<F: Fn()>(f: F) {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue;
+    use rotel::bounded_channel::bounded;
+
+    const EVENTS: &str = r#"[
+        {"time":"2022-10-21T14:05:05.000Z","type":"function","record":"hello"},
+        {"time":"2022-10-21T14:05:05.764Z","type":"platform.runtimeDone","record":{"requestId":"abc","status":"success"}},
+        {"time":"2022-10-21T14:05:05.766Z","type":"platform.report","record":{"requestId":"abc","status":"success","metrics":{"durationMs":1.5,"billedDurationMs":2,"memorySizeMB":128,"maxMemoryUsedMB":64}}}
+    ]"#;
+
+    async fn bodies(events: &'static str, platform_logs: PlatformLogs) -> (Vec<String>, usize) {
+        let (bus_tx, bus_rx) = bounded(10);
+        let (logs_tx, mut logs_rx) = bounded(10);
+
+        handle_request(
+            bus_tx,
+            logs_tx,
+            Resource::default(),
+            platform_logs,
+            Full::new(Bytes::from(events)),
+        )
+        .await
+        .unwrap();
+
+        let mut bus_events = 0;
+        while bus_rx.try_recv().is_some() {
+            bus_events += 1;
+        }
+
+        let msg = logs_rx.next().await.unwrap();
+        let bodies = msg.payload[0].scope_logs[0]
+            .log_records
+            .iter()
+            .map(|lr| match lr.body.clone().unwrap().value.unwrap() {
+                StringValue(s) => s,
+                other => panic!("unexpected body {:?}", other),
+            })
+            .collect();
+        (bodies, bus_events)
+    }
+
+    #[tokio::test]
+    async fn test_platform_records_not_logged_by_default() {
+        let (bodies, bus_events) = bodies(EVENTS, PlatformLogs::default()).await;
+        assert_eq!(vec!["hello".to_string()], bodies);
+        assert_eq!(1, bus_events);
+    }
+
+    #[tokio::test]
+    async fn test_platform_records_logged_in_order() {
+        let (bodies, bus_events) = bodies(
+            EVENTS,
+            PlatformLogs::new(&[PlatformLogType::End, PlatformLogType::Report]),
+        )
+        .await;
+        assert_eq!(
+            vec![
+                "hello".to_string(),
+                "END RequestId: abc".to_string(),
+                "REPORT RequestId: abc Duration: 1.50 ms Billed Duration: 2 ms Memory Size: 128 MB Max Memory Used: 64 MB".to_string(),
+            ],
+            bodies
+        );
+        assert_eq!(1, bus_events);
+    }
+
+    #[tokio::test]
+    async fn test_init_report_status_from_raw_record() {
+        const INIT_EVENTS: &str = r#"[
+            {"time":"2022-10-19T13:52:15.636Z","type":"platform.initStart","record":{"initializationType":"on-demand","phase":"init"}},
+            {"time":"2022-10-19T13:52:25.636Z","type":"platform.initReport","record":{"initializationType":"on-demand","phase":"init","status":"timeout","metrics":{"durationMs":10000.0}}}
+        ]"#;
+        let (bodies, _) = bodies(
+            INIT_EVENTS,
+            PlatformLogs::new(&[PlatformLogType::InitReport]),
+        )
+        .await;
+        assert_eq!(
+            vec![
+                "INIT_REPORT Initialization Type: on-demand Phase: init Status: timeout Duration: 10000.00 ms"
+                    .to_string()
+            ],
+            bodies
+        );
+    }
 }
